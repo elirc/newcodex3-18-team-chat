@@ -2,133 +2,157 @@
 
 This guide turns the chat app into a training lab for WebSocket lifecycle, cursor pagination, Redis presence, optimistic UI, unread counts, and interview-ready full-stack reasoning.
 
-## Fast Track
+## Before You Start: This Repo Is Not Runnable On Its Own
 
-**Inferred commands:** from [server/package.json](../server/package.json) and [client/package.json](../client/package.json).
+This repo is a standalone copy of `apps/18-team-chat` from the parent monorepo [elirc/newcodex3](https://github.com/elirc/newcodex3). It imports `@learning/shared` (`requireAuth`, `asyncRoute`, `errorHandler`, `NotFoundError`, `ValidationError`, and the cursor helpers `encodeCursor` / `decodeCursor` / `takePlusOne`), and both `tsconfig.json` files extend `../../../tsconfig.base.json`. Those live only in the parent repo, and the `-w` commands need its root `package.json`. Running it also needs Postgres (`DATABASE_URL`) and Redis (`REDIS_URL`, default `redis://localhost:6379`). There are no tests or migrations.
 
-| Goal | Command | Status |
-| --- | --- | --- |
-| Install | `npm install` from repo root | Inferred, not run |
-| Run API/socket server | `npm run dev -w @learning/team-chat-server` | Inferred, not run |
-| Run UI | `npm run dev -w @learning/team-chat-client` | Inferred, not run |
-| Seed | `npm run seed -w @learning/team-chat-server` | Inferred, not run |
-| Typecheck | `npm run typecheck -w @learning/team-chat-server` | Inferred, not run |
+**Inferred commands (not run; only work from the newcodex3 root):**
+
+| Goal | Command |
+| --- | --- |
+| Install | `npm install` |
+| Run API + Socket.IO (port 4018 by default) | `npm run dev -w @learning/team-chat-server` |
+| Run UI | `npm run dev -w @learning/team-chat-client` |
+| Seed | `npm run seed -w @learning/team-chat-server` |
+| Typecheck | `npm run typecheck -w @learning/team-chat-server` |
+
+The cursor helpers are short enough to copy into `node -e`; several exercises below do that. Their source is [pagination.ts](https://github.com/elirc/newcodex3/blob/main/packages/shared/src/pagination.ts) in the parent repo.
 
 First files to open:
 
-1. [schema.prisma](../server/prisma/schema.prisma#L10-L72) - conversations, messages, read cursors.
-2. [messages/service.ts](../server/src/messages/service.ts#L12-L96) - pagination, membership, idempotent sends, unread counts.
-3. [socket.ts](../server/src/realtime/socket.ts#L21-L68) - Socket.IO lifecycle.
-4. [presence.ts](../server/src/realtime/presence.ts#L1-L20) - Redis TTL state.
-5. [App.tsx](../client/src/App.tsx#L15-L66) - optimistic message UI.
-
-Fast win: add a "failed to send" state to the optimistic UI mock. Teach-back: explain how `clientNonce` links [App.tsx](../client/src/App.tsx#L21-L29), [socket.ts](../server/src/realtime/socket.ts#L43-L49), and [messages/service.ts](../server/src/messages/service.ts#L49-L65).
+1. [schema.prisma](../server/prisma/schema.prisma#L10-L72) - conversations, members, messages, read cursors.
+2. [messages/service.ts](../server/src/messages/service.ts#L12-L96) - membership, pagination, idempotent sends, read cursors, unread counts.
+3. [messages/routes.ts](../server/src/messages/routes.ts) - the three HTTP routes (history, mark read, unread counts).
+4. [socket.ts](../server/src/realtime/socket.ts#L21-L68) - Socket.IO handshake and event handlers.
+5. [presence.ts](../server/src/realtime/presence.ts#L1-L21) - Redis TTL keys.
+6. [App.tsx](../client/src/App.tsx#L15-L66) - optimistic message mock (no socket or HTTP calls).
 
 ## System Map
 
 ```text
-HTTP history API       Socket.IO events
-      |                      |
- messages/service.ts <-------+
-      |
- Prisma/Postgres durable state
+HTTP: GET history, POST read, GET unread     Socket.IO: join, send, typing, heartbeat
+              |                                        |
+        messages/service.ts  <-------------------------+ (send only)
+              |
+        Prisma / Postgres  (durable)
 
- presence.ts -> Redis TTL ephemeral state
+        presence.ts -> Redis keys with TTL  (ephemeral)
 ```
 
 | Layer | Owns | Anchors | Must not own |
 | --- | --- | --- | --- |
-| UI | optimistic sends, unread display, typing display | [App.tsx](../client/src/App.tsx#L15-L66) | Durable message identity |
-| Socket transport | connection, join, send, typing, heartbeat | [socket.ts](../server/src/realtime/socket.ts#L21-L68) | Message persistence rules |
-| Message service | membership, pagination, idempotency, read cursors | [messages/service.ts](../server/src/messages/service.ts#L12-L96) | Socket room mechanics |
-| Redis presence | short-lived online/typing state | [presence.ts](../server/src/realtime/presence.ts#L3-L20) | Durable messages |
-| Postgres | conversations, messages, read cursors | [schema.prisma](../server/prisma/schema.prisma#L25-L72) | Typing indicators |
+| UI | Optimistic sends, unread badge, typing display | [App.tsx](../client/src/App.tsx#L15-L66) | Durable message identity |
+| HTTP identity | Demo user from `x-user-id` (default `u1`) | [index.ts](../server/src/index.ts#L14-L17) | |
+| Socket transport | Handshake, rooms, send, typing, heartbeat | [socket.ts](../server/src/realtime/socket.ts#L21-L68) | Message persistence rules |
+| Message service | Membership, pagination, idempotency, read cursors | [messages/service.ts](../server/src/messages/service.ts#L12-L96) | Socket room mechanics |
+| Redis presence | Online and typing keys | [presence.ts](../server/src/realtime/presence.ts#L6-L21) | Durable messages |
+| Postgres | Conversations, messages, read cursors | [schema.prisma](../server/prisma/schema.prisma#L25-L72) | Typing indicators |
 
 ## Domain Glossary
 
 | Term | Meaning | Where |
 | --- | --- | --- |
-| Conversation | Channel or DM container | [schema.prisma](../server/prisma/schema.prisma#L25-L34) |
-| ConversationMember | Access boundary for messages | [schema.prisma](../server/prisma/schema.prisma#L36-L45), [messages/service.ts](../server/src/messages/service.ts#L12-L15) |
-| Message | Durable chat event | [schema.prisma](../server/prisma/schema.prisma#L47-L61) |
-| Client nonce | Client-generated idempotency/reconciliation key | [messages/service.ts](../server/src/messages/service.ts#L49-L65) |
-| Read cursor | Last-read timestamp per user/conversation | [schema.prisma](../server/prisma/schema.prisma#L63-L72), [messages/service.ts](../server/src/messages/service.ts#L67-L74) |
-| Presence | Redis TTL heartbeat state | [presence.ts](../server/src/realtime/presence.ts#L6-L20) |
+| Conversation | `CHANNEL` or `DM` container | [schema.prisma](../server/prisma/schema.prisma#L25-L34) |
+| ConversationMember | Access boundary for messages | [schema.prisma](../server/prisma/schema.prisma#L36-L45), [assertMember](../server/src/messages/service.ts#L12-L15) |
+| Message | Durable chat event with soft-delete `deletedAt` | [schema.prisma](../server/prisma/schema.prisma#L47-L61) |
+| Client nonce | Idempotency key, unique per sender | [schema.prisma](../server/prisma/schema.prisma#L59), [messages/service.ts](../server/src/messages/service.ts#L52-L64) |
+| Read cursor | Last-read timestamp per user and conversation | [schema.prisma](../server/prisma/schema.prisma#L63-L72), [markRead](../server/src/messages/service.ts#L67-L75) |
+| Presence key | `presence:{userId}:{socketId}`, 45-second TTL | [presence.ts](../server/src/realtime/presence.ts#L4-L8) |
 
 ## Key Flows
 
 ### Flow: Paginate Message History
 
-| Step | Owner | File | What happens | Risk |
-| --- | --- | --- | --- | --- |
-| Membership | Service | [messages/service.ts](../server/src/messages/service.ts#L12-L18) | Rejects non-members | IDOR |
-| Cursor decode | Shared/service | [messages/service.ts](../server/src/messages/service.ts#L20-L35) | Applies createdAt/id cursor | Cursor tampering |
-| Fetch | Prisma | [messages/service.ts](../server/src/messages/service.ts#L21-L37) | Desc order, limit plus one, sender include | Wrong ordering on equal timestamps |
-| Return | Service | [messages/service.ts](../server/src/messages/service.ts#L39-L46) | Reverse for display, encode next cursor | Off-by-one |
+| Step | File | What happens | Risk |
+| --- | --- | --- | --- |
+| Validate | [messages/routes.ts](../server/src/messages/routes.ts#L8-L15) | `limit` coerced to an int 1-100, default 30 | A zod failure becomes a 500 (shared `errorHandler` only knows `AppError`) |
+| Membership | [messages/service.ts](../server/src/messages/service.ts#L18) | Non-members get 404 | |
+| Cursor | [messages/service.ts](../server/src/messages/service.ts#L20-L32) | Decodes `{ createdAt, id }`; rows strictly older, ties broken by `id` | A malformed cursor makes `JSON.parse` throw, which is a 500 |
+| Fetch | [messages/service.ts](../server/src/messages/service.ts#L21-L37) | Newest first, `take: limit + 1`, sender included | Index `[conversationId, createdAt, id]` matches this order |
+| Return | [messages/service.ts](../server/src/messages/service.ts#L39-L46) | Extra row means `hasMore`; next cursor is the oldest returned row; items reversed to oldest-first | |
 
-Drill: explain why the cursor uses both `createdAt` and `id`.
+### Flow: Send Message Over The Socket
 
-### Flow: Send Optimistic Message
+| Step | File | What happens | Risk |
+| --- | --- | --- | --- |
+| Handshake | [socket.ts](../server/src/realtime/socket.ts#L26-L32) | Trusts `auth.userId` and `auth.email` from the client | Anyone can claim any user |
+| Join | [socket.ts](../server/src/realtime/socket.ts#L39-L41) | Joins `conversation:{id}` with **no membership check** | Non-members receive every message and typing event in that room |
+| Send | [socket.ts](../server/src/realtime/socket.ts#L43-L50) | `createMessage`, then broadcast with `clientNonce`; errors go back as an `error` event | |
+| Persist | [messages/service.ts](../server/src/messages/service.ts#L49-L65) | Body must be non-blank; membership checked; upsert on `(senderId, clientNonce)` with `update: {}` | A retried nonce returns the original row even if body or conversation differ |
 
-| Step | Owner | File | What happens | Data shape | Risk |
-| --- | --- | --- | --- | --- | --- |
-| UI | Client | [App.tsx](../client/src/App.tsx#L21-L29) | Creates nonce and optimistic row | `{ id, sender, body, optimistic }` | Stale draft closure if async changes expand |
-| Socket | Server | [socket.ts](../server/src/realtime/socket.ts#L43-L49) | Calls service and emits created event | `{ message, clientNonce }` | Error handling must map to client state |
-| Service | DB | [messages/service.ts](../server/src/messages/service.ts#L49-L65) | Upserts by sender/nonce | `Message` | Unique nullable nonce semantics |
-| Schema | DB | [schema.prisma](../server/prisma/schema.prisma#L47-L60) | Enforces message index/idempotency | row | Provider-specific nullable unique behavior |
-
-Senior noticing: `clientNonce` is optional in the schema but always generated in service when missing. That is a useful invariant to test.
+The nonce is generated server-side when missing ([line 52](../server/src/messages/service.ts#L52)), so every stored message has one and the nullable-unique question does not arise for rows written by this service.
 
 ### Flow: Presence And Typing
 
-| Step | Owner | File | What happens | Risk |
-| --- | --- | --- | --- | --- |
-| Connect | Socket | [socket.ts](../server/src/realtime/socket.ts#L34-L38) | Heartbeat and broadcast online | False offline on disconnect with multiple tabs |
-| Heartbeat | Redis | [presence.ts](../server/src/realtime/presence.ts#L6-L8) | Sets TTL key | Redis outage |
-| Typing | Redis/socket | [socket.ts](../server/src/realtime/socket.ts#L52-L55), [presence.ts](../server/src/realtime/presence.ts#L19-L20) | Stores 5s typing TTL and broadcasts | Typing noise |
+| Step | File | What happens | Risk |
+| --- | --- | --- | --- |
+| Connect | [socket.ts](../server/src/realtime/socket.ts#L34-L37) | `await heartbeat(...)`, then broadcast online | Listeners are registered only after that `await` (see findings) |
+| Heartbeat | [socket.ts](../server/src/realtime/socket.ts#L57-L59) | Refreshes the 45 s key; errors swallowed | |
+| Typing | [socket.ts](../server/src/realtime/socket.ts#L52-L55) | Sets a 5 s Redis key, broadcasts to the room | No membership check; no try/catch |
+| Disconnect | [socket.ts](../server/src/realtime/socket.ts#L61-L64) | Deletes this socket's key, broadcasts **offline** | Wrong with two tabs open |
+
+## Findings From Reading The Code
+
+1. **Listeners after `await`.** The connection handler awaits Redis on [line 36](../server/src/realtime/socket.ts#L36) before calling any `socket.on`. Events the client emits right after connecting (typically `conversation:join`) can arrive before a listener exists and be dropped. If Redis is down, the `await` rejects inside an async handler nobody catches.
+2. **Read-side data that nothing reads.** `isOnline` ([presence.ts](../server/src/realtime/presence.ts#L14-L17)) is never imported, and the `typing:*` keys are written but never read. Presence is only ever pushed as events.
+3. **Unread counts are N+1.** [listUnreadCounts](../server/src/messages/service.ts#L77-L96) runs two queries per conversation (in parallel via `Promise.all`). Fine for a handful of conversations, not for hundreds.
+4. **Client mock vs server.** The UI badge counts every message not from Maya and never resets ([App.tsx](../client/src/App.tsx#L19)); the server counts messages newer than the read cursor. Typing a draft shows "Maya typing" to Maya herself (line 59). "Load older" and the channel buttons have no handlers. Seed data has 2 users, 1 channel, 2 messages; the UI also shows Nina, `#engineering`, and a DM that do not exist on the server.
+
+## Exercises
+
+1. **Decode a cursor.** Goal: show exactly what a client sees in `nextCursor`.
+   **Check:** `node -e "const enc=i=>Buffer.from(JSON.stringify(i)).toString('base64url');const c=enc({createdAt:new Date('2026-05-01T10:00:00Z'),id:'m2'});console.log(c);console.log(JSON.parse(Buffer.from(c,'base64url').toString('utf8')))"` prints `eyJjcmVhdGVkQXQiOiIyMDI2LTA1LTAxVDEwOjAwOjAwLjAwMFoiLCJpZCI6Im0yIn0` and `{ createdAt: '2026-05-01T10:00:00.000Z', id: 'm2' }`. The cursor is readable and forgeable by the client; explain why that is acceptable here (membership is still checked) and when it would not be.
+
+2. **Tamper with a cursor.** Goal: predict the HTTP status for `?cursor=hello`.
+   **Check:** `node -e "try{JSON.parse(Buffer.from('hello','base64url').toString('utf8'))}catch(e){console.log(e.name)}"` prints `SyntaxError`. That is not an `AppError`, so the client gets 500. Write the guard you would add.
+
+3. **Limit math.** Goal: predict `take` for limits 30, 0, and 500.
+   **Check:** `node -e "const t=l=>Math.min(Math.max(l,1),100)+1;console.log(t(30),t(0),t(500))"` prints `31 2 101`. Then explain why 0 and 500 never reach the service from HTTP (the zod schema rejects them first).
+
+4. **Why both fields?** Goal: explain why the cursor stores `createdAt` **and** `id`.
+   **Check:** the two `OR` branches at [messages/service.ts](../server/src/messages/service.ts#L27-L30) and the matching `orderBy` on line 34. Construct two messages with the same `createdAt` and show which page each lands on.
+
+5. **Audit the socket handlers.** Goal: list which events check conversation membership.
+   **Check:** `grep -n "socket.on(" server/src/realtime/socket.ts` prints 5 handlers (lines 39, 43, 52, 57, 61). Only `message:send` checks membership, and only indirectly through `createMessage`.
+
+6. **Find dead presence code.** Goal: confirm finding 2.
+   **Check:** `grep -rn "isOnline" server/src` prints only its definition in `presence.ts`.
+
+7. **Idempotency edge.** Goal: describe what happens when the same `clientNonce` is sent twice with different bodies.
+   **Check:** [messages/service.ts](../server/src/messages/service.ts#L54-L64) upserts with `update: {}`, so the second call returns the first message unchanged and the socket rebroadcasts it to `payload.conversationId`. Decide whether a mismatch should be a 409.
 
 ## Stack Mastery
 
-**Event loop and async:** [socket.ts](../server/src/realtime/socket.ts#L43-L49) handles async message creation inside an event callback. Strong interview answer includes error propagation to socket clients, backpressure, and avoiding unhandled promise rejections.
+**Event loop and async:** socket handlers at [socket.ts](../server/src/realtime/socket.ts#L43-L55) are async callbacks Socket.IO does not await. `message:send` catches its own errors; `typing:start` does not, so a Redis failure becomes an unhandled rejection.
 
-**Cursor pagination:** [messages/service.ts](../server/src/messages/service.ts#L20-L46) is a classic stable pagination pattern. Explain why offset pagination fails under new inserts.
+**Cursor pagination:** explain why offset pagination repeats or skips rows when new messages arrive while you page backwards.
 
-**React optimistic UI:** [App.tsx](../client/src/App.tsx#L21-L29) shows optimistic insert then reconciliation. Mid-level answer adds failure state and retry.
+**React optimistic UI:** [App.tsx](../client/src/App.tsx#L21-L30) inserts a row keyed by the nonce, then swaps the id after a fake 700 ms delay. A real version would match on `clientNonce` from `message:created` and needs a failure state.
 
-**Redis TTL:** [presence.ts](../server/src/realtime/presence.ts#L6-L20) stores ephemeral facts. Senior answer: Redis is not the source of truth for messages.
+**Redis TTL:** presence keys expire on their own if a process dies, which is why TTL beats an explicit "offline" write for ephemeral state.
 
 ## Pattern Cards
 
 ### Pattern: Membership As Access Boundary
 
-**Problem:** Prevent non-members from reading/sending in a conversation.
-**Real example:** [messages/service.ts](../server/src/messages/service.ts#L12-L18).
-**Second example:** read cursor also asserts membership at [messages/service.ts](../server/src/messages/service.ts#L67-L74).
-**Failure modes:** joining a socket room without membership verification.
-**Drill:** Add membership validation before [socket join](../server/src/realtime/socket.ts#L39-L41) on paper.
+**Real example:** [assertMember](../server/src/messages/service.ts#L12-L15) in `listMessages`, `createMessage`, `markRead`.
+**Gap:** room joins and typing events skip it.
 
 ### Pattern: Idempotent Create By Client Nonce
 
-**Problem:** Retry-safe optimistic sends.
-**Real example:** [messages/service.ts](../server/src/messages/service.ts#L49-L65).
-**Second example:** schema unique at [schema.prisma](../server/prisma/schema.prisma#L59-L60).
-**Failure modes:** duplicate sends, nullable unique quirks, reusing nonce across users.
+**Real example:** [messages/service.ts](../server/src/messages/service.ts#L49-L65) plus `@@unique([senderId, clientNonce])`.
+**Failure modes:** reusing a nonce with different content; nonces scoped per sender only, so two users can share one safely.
 
 ### Pattern: Durable vs Ephemeral State Split
 
-**Problem:** Keep messages reliable and presence cheap.
-**Real example:** messages in Postgres at [schema.prisma](../server/prisma/schema.prisma#L47-L61); presence in Redis at [presence.ts](../server/src/realtime/presence.ts#L6-L20).
-**Failure modes:** storing business-critical messages only in Redis.
+Messages and read cursors in Postgres; presence and typing in Redis with TTLs.
 
 ## Code Reading Gym
 
-Annotation drills:
-
-1. [messages/service.ts](../server/src/messages/service.ts#L17-L46): annotate pagination invariants.
-2. [messages/service.ts](../server/src/messages/service.ts#L49-L65): annotate idempotency key and data ownership.
-3. [socket.ts](../server/src/realtime/socket.ts#L26-L32): annotate auth handshake assumptions.
-4. [presence.ts](../server/src/realtime/presence.ts#L14-L16): annotate why `keys` is risky at scale.
-5. [App.tsx](../client/src/App.tsx#L21-L29): annotate optimistic lifecycle.
+1. [messages/service.ts](../server/src/messages/service.ts#L17-L47): annotate pagination invariants.
+2. [socket.ts](../server/src/realtime/socket.ts#L26-L32): annotate the handshake assumptions.
+3. [socket.ts](../server/src/realtime/socket.ts#L34-L65): mark every line that runs before listeners exist.
+4. [presence.ts](../server/src/realtime/presence.ts#L14-L17): why `KEYS` is risky at scale.
 
 Fake-code contrast:
 
@@ -139,90 +163,62 @@ socket.on("message:send", (payload) => {
 });
 ```
 
-Better shape: persist via [createMessage](../server/src/messages/service.ts#L49-L65), then emit server truth with `clientNonce` from [socket.ts](../server/src/realtime/socket.ts#L43-L47).
-
-Review kata: a PR removes [assertMember](../server/src/messages/service.ts#L12-L15) from `listMessages`. Blocking finding: conversation IDOR.
+Better shape: persist via `createMessage`, then emit server truth to the conversation room with `clientNonce`, as [socket.ts](../server/src/realtime/socket.ts#L43-L50) does.
 
 ## Quality Engineering
 
-Testing recipes:
+No tests exist. Proposed:
 
-- Pagination returns stable `nextCursor` from [messages/service.ts](../server/src/messages/service.ts#L39-L46).
-- Non-member cannot list messages due to [assertMember](../server/src/messages/service.ts#L12-L15).
-- Duplicate `clientNonce` returns same message due to [messages/service.ts](../server/src/messages/service.ts#L54-L64).
-- Socket `message:send` emits error payload on service failure at [socket.ts](../server/src/realtime/socket.ts#L47-L49).
-- Presence TTL is set with `EX` in [presence.ts](../server/src/realtime/presence.ts#L6-L8).
+- Pagination: two pages with tied timestamps never repeat or skip a row.
+- Membership: non-member gets 404 on history and mark-read.
+- Idempotency: same nonce twice yields one row.
+- Socket: non-member `conversation:join` is rejected (fails today).
 
 Debug scenarios:
 
-1. Duplicate messages after reconnect: inspect client nonce handling and [upsert](../server/src/messages/service.ts#L54-L64).
-2. Unread count incorrect: inspect [listUnreadCounts](../server/src/messages/service.ts#L77-L96).
-3. User appears offline with two tabs: inspect [removeSocket](../server/src/realtime/presence.ts#L10-L12) and broadcast at [socket.ts](../server/src/realtime/socket.ts#L61-L64).
-4. Older messages repeat: inspect cursor comparison at [messages/service.ts](../server/src/messages/service.ts#L27-L35).
-5. Socket can join any room: investigate [socket.ts](../server/src/realtime/socket.ts#L39-L41); membership check is missing there.
-
-Security checklist:
-
-- HTTP reads must assert conversation membership.
-- Socket joins should assert membership before `socket.join`.
-- Handshake auth at [socket.ts](../server/src/realtime/socket.ts#L26-L32) is a demo boundary; production needs token verification.
-- Validate message length and content.
-- Rate-limit sends and typing events.
+1. Duplicate messages after reconnect: is the client re-sending with a new nonce?
+2. Unread count wrong: compare `lastReadAt` with message `createdAt` (strict `gt`).
+3. User shows offline with two tabs open: [socket.ts](../server/src/realtime/socket.ts#L61-L64) broadcasts offline without checking other sockets.
+4. First room events missing after connect: finding 1.
 
 ## Contribution Practice
 
 Good first tickets:
 
-1. Add max message length validation. Anchor: [messages/service.ts](../server/src/messages/service.ts#L49-L52).
-2. Add UI failed-send state. Anchor: [App.tsx](../client/src/App.tsx#L21-L29).
-3. Add unread count display per conversation. Anchor: [App.tsx](../client/src/App.tsx#L34-L39), [messages/service.ts](../server/src/messages/service.ts#L77-L96).
-4. Replace Redis `keys` with scan. Anchor: [presence.ts](../server/src/realtime/presence.ts#L14-L16).
-5. Add pagination unit/integration test plan. Anchor: [messages/service.ts](../server/src/messages/service.ts#L17-L46).
+1. Add a max message length (route schema or service).
+2. Map invalid cursors and `ZodError` to 400.
+3. Replace `KEYS` with `SCAN` or a per-user set.
+4. Register socket listeners before awaiting the heartbeat.
 
 Mid-level tickets:
 
-1. Verify socket room join membership.
-2. Add message edit/delete with audit implications.
-3. Add unread counts over socket events.
-4. Add typing debounce on the client and server throttling.
+1. Membership check on `conversation:join` and `typing:start`.
+2. Only broadcast offline when the user has no remaining presence keys (this is what `isOnline` is for).
+3. One grouped query for unread counts.
 
 Senior projects:
 
-1. Design horizontal Socket.IO scaling with Redis adapter.
-2. Design durable event delivery and missed-message recovery.
-3. Design observability for latency, socket churn, and dropped sends.
+1. Horizontal Socket.IO scaling with the Redis adapter.
+2. Missed-message recovery after reconnect using the history cursor.
+3. Real authentication shared by HTTP and the socket handshake.
 
 ## Interview Prep From This App
 
-Language/runtime:
-
-- What happens when an async Socket.IO handler throws? Use [socket.ts](../server/src/realtime/socket.ts#L43-L49).
-- Explain serial vs parallel DB calls in [listUnreadCounts](../server/src/messages/service.ts#L77-L96).
-
-Framework:
-
-- Why is `key={message.id}` important in [App.tsx](../client/src/App.tsx#L48-L52)?
-
-System design:
-
-- Design Slack-lite. Junior: channels and messages. Mid-level: pagination, unread, sockets, presence. Senior: fanout, ordering, retries, multi-region, backpressure, observability.
-
-Code review:
-
-- What is the highest-severity finding if a PR trusts `conversationId` from the socket without membership checks?
-
-Behavioral:
-
-- "Tell me about debugging a race." Discuss optimistic UI reconciliation using client nonce.
+- What happens when an async Socket.IO handler throws? Compare `message:send` and `typing:start`.
+- Why is `key={message.id}` important in [App.tsx](../client/src/App.tsx#L49), and what happens to React state when the optimistic id changes?
+- Design Slack-lite. Junior: channels and messages. Mid-level: pagination, unread, sockets, presence. Senior: fanout, ordering, retries, backpressure, observability.
+- What is the highest-severity finding if a PR trusts `conversationId` on `conversation:join`? (It already does.)
 
 ## Risk Register
 
 | Risk | Evidence | Impact | Confidence | Suggested fix |
 | --- | --- | --- | --- | --- |
-| Socket join lacks membership check | [socket.ts](../server/src/realtime/socket.ts#L39-L41) | Unauthorized room events | High | Call membership guard before join |
-| Redis `keys` can block at scale | [presence.ts](../server/src/realtime/presence.ts#L14-L16) | Latency spike | High | Use scan or per-user set |
-| Demo auth trusts handshake | [socket.ts](../server/src/realtime/socket.ts#L26-L32) | Spoofing | High | Verify JWT/session |
+| Socket join lacks membership check | [socket.ts](../server/src/realtime/socket.ts#L39-L41) | Eavesdropping on any conversation | Confirmed by reading | Call `assertMember` before join |
+| Handshake trusts client | [socket.ts](../server/src/realtime/socket.ts#L26-L32) | Impersonation | Confirmed | Verify a token |
+| Listeners after `await` | [socket.ts](../server/src/realtime/socket.ts#L36-L39) | Dropped early events | High | Register first, then await |
+| Redis `KEYS` | [presence.ts](../server/src/realtime/presence.ts#L15) | Latency spikes at scale | High | `SCAN` or sets |
+| Bad cursor is a 500 | Shared `decodeCursor` | Noisy errors | Confirmed | Validate cursor |
 
 ## Verification Notes
 
-Inspected on 2026-07-04: message service, socket lifecycle, Redis presence, Prisma schema, React app. Commands were limited to line-numbered reads; no install/build/test was run. Security risks are based on scaffold code and should be validated before productionizing.
+Re-verified on 2026-10-06 by reading every file in this repo plus `packages/shared` in the parent repo. The `node -e` and grep checks above were executed and their output is quoted. Nothing was installed or served.
